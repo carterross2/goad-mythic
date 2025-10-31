@@ -1,0 +1,11 @@
+{
+    "name": "mythic",
+    "description": "Add Mythic C2 server to the lab",
+    "machines": [
+        "mythic"
+    ],
+    "compatibility": [
+        "*"
+    ],
+    "impact": "add a linux machine with Mythic C2 framework"
+}

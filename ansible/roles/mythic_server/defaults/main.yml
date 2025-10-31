@@ -1,0 +1,41 @@
+---
+# Mythic installation settings
+mythic_install_dir: "/opt/Mythic"
+mythic_version: "master"
+mythic_repo_url: "https://github.com/its-a-feature/Mythic.git"
+
+# SSL/TLS certificate settings
+mythic_ssl_dir: "/opt/Mythic/ssl"
+mythic_ca_days: 3650  # 10 years
+mythic_cert_days: 730  # 2 years
+mythic_ca_cn: "GOAD Lab CA"
+mythic_server_cn: "mythic.lab"
+
+# User settings
+mythic_user: "mythic"
+mythic_user_password: "mythic"
+mythic_user_groups:
+  - sudo
+  - docker
+
+# Mythic port settings (default values)
+mythic_nginx_port: 7443
+mythic_server_port: 17443
+
+# C2 Profile repositories
+mythic_c2_profiles:
+  - name: http
+    repo: "https://github.com/MythicC2Profiles/http.git"
+  - name: smb
+    repo: "https://github.com/MythicC2Profiles/smb"
+  - name: tcp
+    repo: "https://github.com/MythicC2Profiles/tcp"
+  - name: dns
+    repo: "https://github.com/MythicC2Profiles/dns.git"
+
+# Agent repositories
+mythic_agents:
+  - name: poseidon
+    repo: "https://github.com/MythicAgents/poseidon.git"
+  - name: apollo
+    repo: "https://github.com/MythicAgents/Apollo.git"

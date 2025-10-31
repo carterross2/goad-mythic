@@ -1,0 +1,75 @@
+---
+# Play 1: Install Mythic C2 Server
+- name: Install Mythic C2 Server
+  hosts: mythic_server
+  become: yes
+  roles:
+    - { role: 'mythic_server', tags: 'mythic_install' }
+
+# Play 2: Fetch CA Certificate for Distribution
+- name: Fetch CA certificate from Mythic server
+  hosts: mythic_server
+  tasks:
+    - name: Read CA certificate
+      slurp:
+        src: /opt/Mythic/ssl/ca.crt
+      register: ca_cert_content
+
+# Play 3: Configure Windows Machines (ALL LABS)
+- name: Configure Windows machines for Mythic
+  hosts: mythic_targets_windows
+  tasks:
+    - name: Add mythic.lab to Windows hosts file
+      win_lineinfile:
+        path: C:\Windows\System32\drivers\etc\hosts
+        line: "{{hostvars['mythic'].ansible_host}} mythic.lab mythic"
+        state: present
+
+    - name: Create temp directory for CA certificate
+      win_file:
+        path: C:\temp
+        state: directory
+
+    - name: Copy CA certificate to Windows
+      win_copy:
+        content: "{{ hostvars['mythic']['ca_cert_content']['content'] | b64decode }}"
+        dest: C:\temp\goad-lab-ca.crt
+
+    - name: Import CA to Windows certificate store
+      win_shell: |
+        $certPath = "C:\temp\goad-lab-ca.crt"
+        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $certPath
+        $thumbprint = $cert.Thumbprint
+
+        $existingCert = Get-ChildItem -Path Cert:\LocalMachine\Root | Where-Object { $_.Thumbprint -eq $thumbprint }
+
+        if ($null -eq $existingCert) {
+            Import-Certificate -FilePath $certPath -CertStoreLocation Cert:\LocalMachine\Root
+            Write-Output "Certificate imported"
+        } else {
+            Write-Output "Certificate already exists"
+        }
+      register: cert_import
+      changed_when: "'Certificate imported' in cert_import.stdout"
+
+# Play 4: Configure Linux Machines (GOAD lab only, skipped in other labs)
+- name: Configure Linux machines for Mythic
+  hosts: mythic_targets_linux
+  become: yes
+  tasks:
+    - name: Add mythic.lab to Linux hosts file
+      lineinfile:
+        path: /etc/hosts
+        line: "{{hostvars['mythic'].ansible_host}} mythic.lab mythic"
+        state: present
+
+    - name: Copy CA certificate to Linux
+      copy:
+        content: "{{ hostvars['mythic']['ca_cert_content']['content'] | b64decode }}"
+        dest: /usr/local/share/ca-certificates/goad-lab-ca.crt
+        mode: '0644'
+
+    - name: Update CA certificates
+      command: update-ca-certificates
+      register: update_ca_result
+      changed_when: "'1 added' in update_ca_result.stdout"

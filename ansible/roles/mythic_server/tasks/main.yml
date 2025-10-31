@@ -1,0 +1,562 @@
+---
+# Task 1: Update apt cache
+- name: Update apt cache
+  apt:
+    update_cache: yes
+    cache_valid_time: 86400
+
+# Task 2: Install required packages
+- name: Install required packages
+  apt:
+    name:
+      - docker.io
+      - git
+      - make
+      - openssl
+      - python3
+      - python3-pip
+      - curl
+      - ca-certificates
+    state: present
+
+# Task 3: Start and enable Docker
+- name: Start and enable Docker service
+  systemd:
+    name: docker
+    state: started
+    enabled: yes
+
+# Task 4: Install Docker Compose V2
+- name: Create Docker CLI plugins directory
+  file:
+    path: /usr/local/lib/docker/cli-plugins
+    state: directory
+    mode: '0755'
+
+- name: Download Docker Compose V2
+  get_url:
+    url: https://github.com/docker/compose/releases/download/v2.21.0/docker-compose-linux-x86_64
+    dest: /usr/local/lib/docker/cli-plugins/docker-compose
+    mode: '0755'
+
+- name: Create docker-compose symlink for compatibility
+  file:
+    src: /usr/local/lib/docker/cli-plugins/docker-compose
+    dest: /usr/local/bin/docker-compose
+    state: link
+
+# Task 5: Create mythic user
+- name: Create mythic user
+  user:
+    name: "{{ mythic_user }}"
+    groups: "{{ mythic_user_groups }}"
+    shell: /bin/bash
+    create_home: yes
+    state: present
+
+# Task 6: Set mythic user password
+- name: Set mythic user password
+  shell: "echo '{{ mythic_user }}:{{ mythic_user_password }}' | chpasswd"
+  no_log: true
+
+# Task 7: Configure passwordless sudo for mythic user
+- name: Configure passwordless sudo for mythic user
+  lineinfile:
+    path: /etc/sudoers.d/mythic
+    line: "{{ mythic_user }} ALL=(ALL) NOPASSWD:ALL"
+    create: yes
+    mode: '0440'
+    validate: 'visudo -cf %s'
+
+# Task 8: Clone Mythic repository
+- name: Clone Mythic repository
+  git:
+    repo: "{{ mythic_repo_url }}"
+    dest: "{{ mythic_install_dir }}"
+    version: "{{ mythic_version }}"
+    force: yes
+  register: mythic_clone
+
+# Task 9: Set ownership of Mythic directory
+- name: Set ownership of Mythic directory
+  file:
+    path: "{{ mythic_install_dir }}"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    recurse: yes
+
+# Task 10: Configure git safe directory for mythic user
+- name: Configure git safe directory for mythic user
+  shell: "sudo -u {{ mythic_user }} git config --global --add safe.directory {{ mythic_install_dir }}"
+  args:
+    creates: "/home/{{ mythic_user }}/.gitconfig"
+
+# Task 11: Build mythic-cli
+- name: Build mythic-cli
+  make:
+    chdir: "{{ mythic_install_dir }}"
+  environment:
+    HOME: "/home/{{ mythic_user }}"
+
+# Task 12: Create SSL directory
+- name: Create SSL directory
+  file:
+    path: "{{ mythic_ssl_dir }}"
+    state: directory
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0755'
+
+# Task 13: Generate CA private key
+- name: Generate CA private key
+  shell: |
+    openssl genrsa -out "{{ mythic_ssl_dir }}/ca.key" 4096
+  args:
+    creates: "{{ mythic_ssl_dir }}/ca.key"
+
+# Task 14: Set CA key permissions
+- name: Set CA key permissions
+  file:
+    path: "{{ mythic_ssl_dir }}/ca.key"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0600'
+
+# Task 15: Generate self-signed CA certificate
+- name: Generate self-signed CA certificate
+  shell: |
+    openssl req -x509 -new -nodes \
+      -key "{{ mythic_ssl_dir }}/ca.key" \
+      -sha256 -days {{ mythic_ca_days }} \
+      -out "{{ mythic_ssl_dir }}/ca.crt" \
+      -subj "/CN={{ mythic_ca_cn }}"
+  args:
+    creates: "{{ mythic_ssl_dir }}/ca.crt"
+
+# Task 16: Set CA certificate permissions
+- name: Set CA certificate permissions
+  file:
+    path: "{{ mythic_ssl_dir }}/ca.crt"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0644'
+
+# Task 17: Generate server private key
+- name: Generate server private key
+  shell: |
+    openssl genrsa -out "{{ mythic_ssl_dir }}/mythic.key" 2048
+  args:
+    creates: "{{ mythic_ssl_dir }}/mythic.key"
+
+# Task 18: Set server key permissions
+- name: Set server key permissions
+  file:
+    path: "{{ mythic_ssl_dir }}/mythic.key"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0600'
+
+# Task 19: Create OpenSSL config for SAN
+- name: Create OpenSSL config for server certificate with SAN
+  copy:
+    dest: "{{ mythic_ssl_dir }}/openssl.cnf"
+    content: |
+      [req]
+      default_bits = 2048
+      prompt = no
+      default_md = sha256
+      distinguished_name = dn
+      req_extensions = v3_req
+
+      [dn]
+      CN = {{ mythic_server_cn }}
+
+      [v3_req]
+      subjectAltName = @alt_names
+
+      [alt_names]
+      DNS.1 = {{ mythic_server_cn }}
+      DNS.2 = mythic
+      IP.1 = {{ ansible_host }}
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0644'
+
+# Task 20: Generate server certificate signing request
+- name: Generate server certificate signing request
+  shell: |
+    openssl req -new \
+      -key "{{ mythic_ssl_dir }}/mythic.key" \
+      -out "{{ mythic_ssl_dir }}/mythic.csr" \
+      -config "{{ mythic_ssl_dir }}/openssl.cnf"
+  args:
+    creates: "{{ mythic_ssl_dir }}/mythic.csr"
+
+# Task 21: Sign server certificate with CA
+- name: Sign server certificate with CA
+  shell: |
+    openssl x509 -req \
+      -in "{{ mythic_ssl_dir }}/mythic.csr" \
+      -CA "{{ mythic_ssl_dir }}/ca.crt" \
+      -CAkey "{{ mythic_ssl_dir }}/ca.key" \
+      -CAcreateserial \
+      -out "{{ mythic_ssl_dir }}/mythic.crt" \
+      -days {{ mythic_cert_days }} \
+      -sha256 \
+      -extensions v3_req \
+      -extfile "{{ mythic_ssl_dir }}/openssl.cnf"
+  args:
+    creates: "{{ mythic_ssl_dir }}/mythic.crt"
+
+# Task 22: Set server certificate permissions
+- name: Set server certificate permissions
+  file:
+    path: "{{ mythic_ssl_dir }}/mythic.crt"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0644'
+
+# Task 23: Check if Mythic .env file exists
+- name: Check if Mythic .env file exists
+  stat:
+    path: "{{ mythic_install_dir }}/.env"
+  register: mythic_env_file
+
+# Task 24: Initialize Mythic to generate .env
+- name: Initialize Mythic to generate .env
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli status"
+  when: not mythic_env_file.stat.exists
+  register: mythic_init
+
+# Task 25: Update Mythic .env with custom certificate paths
+- name: Update Mythic .env with custom SSL certificate path
+  lineinfile:
+    path: "{{ mythic_install_dir }}/.env"
+    regexp: '^MYTHIC_SERVER_CERT_PATH='
+    line: 'MYTHIC_SERVER_CERT_PATH={{ mythic_ssl_dir }}/mythic.crt'
+    state: present
+
+- name: Update Mythic .env with custom SSL key path
+  lineinfile:
+    path: "{{ mythic_install_dir }}/.env"
+    regexp: '^MYTHIC_SERVER_KEY_PATH='
+    line: 'MYTHIC_SERVER_KEY_PATH={{ mythic_ssl_dir }}/mythic.key'
+    state: present
+
+# Task 26: Create nginx-docker/ssl directory with proper permissions
+- name: Create nginx-docker/ssl directory
+  file:
+    path: "{{ mythic_install_dir }}/nginx-docker/ssl"
+    state: directory
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0755'
+    recurse: yes
+
+# Task 27: Copy certificates to nginx-docker/ssl directory
+- name: Copy CA certificate for nginx
+  copy:
+    src: "{{ mythic_ssl_dir }}/ca.crt"
+    dest: "{{ mythic_install_dir }}/nginx-docker/ssl/mythic-ca.crt"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0644'
+    remote_src: yes
+
+- name: Copy server certificate for nginx
+  copy:
+    src: "{{ mythic_ssl_dir }}/mythic.crt"
+    dest: "{{ mythic_install_dir }}/nginx-docker/ssl/mythic-cert.crt"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0644'
+    remote_src: yes
+
+- name: Copy server key for nginx
+  copy:
+    src: "{{ mythic_ssl_dir }}/mythic.key"
+    dest: "{{ mythic_install_dir }}/nginx-docker/ssl/mythic-ssl.key"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0600'
+    remote_src: yes
+
+# Task 28: Start Mythic services
+- name: Start Mythic services
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli start"
+  register: mythic_start
+  changed_when: "'Starting' in mythic_start.stdout"
+
+# Task 29: Wait for Mythic to be ready
+- name: Wait for Mythic web interface to be ready
+  uri:
+    url: "https://{{ ansible_host }}:{{ mythic_nginx_port }}"
+    validate_certs: no
+    status_code: 200
+  register: result
+  until: result.status == 200
+  retries: 30
+  delay: 10
+  ignore_errors: yes
+
+# Task 30: Check if HTTP C2 profile is installed
+- name: Check if HTTP C2 profile is installed
+  stat:
+    path: "{{ mythic_install_dir }}/InstalledServices/http"
+  register: http_profile_installed
+
+# Task 31: Install HTTP C2 profile
+- name: Install HTTP C2 profile
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli install github https://github.com/MythicC2Profiles/http.git"
+  when: not http_profile_installed.stat.exists
+  register: http_install
+
+# Task 32: Check if SMB C2 profile is installed
+- name: Check if SMB C2 profile is installed
+  stat:
+    path: "{{ mythic_install_dir }}/InstalledServices/smb"
+  register: smb_profile_installed
+
+# Task 33: Install SMB C2 profile
+- name: Install SMB C2 profile
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli install github https://github.com/MythicC2Profiles/smb"
+  when: not smb_profile_installed.stat.exists
+  register: smb_install
+
+# Task 34: Check if TCP C2 profile is installed
+- name: Check if TCP C2 profile is installed
+  stat:
+    path: "{{ mythic_install_dir }}/InstalledServices/tcp"
+  register: tcp_profile_installed
+
+# Task 35: Install TCP C2 profile
+- name: Install TCP C2 profile
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli install github https://github.com/MythicC2Profiles/tcp"
+  when: not tcp_profile_installed.stat.exists
+  register: tcp_install
+
+# Task 35.1: Create systemd-resolved drop-in directory
+- name: Ensure systemd-resolved drop-in directory exists
+  file:
+    path: /etc/systemd/resolved.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+# Task 35.2: Disable systemd-resolved stub listener to free port 53
+- name: Configure systemd-resolved to disable stub listener for DNS C2
+  copy:
+    dest: /etc/systemd/resolved.conf.d/mythic-dns-c2.conf
+    content: |
+      # Mythic DNS C2 Compatibility Configuration
+      # Disables systemd-resolved stub listener to free port 53
+      # for the Mythic DNS C2 profile
+
+      [Resolve]
+      DNSStubListener=no
+      DNS=8.8.8.8 1.1.1.1
+      FallbackDNS=8.8.4.4 1.0.0.1
+      DNSSEC=allow-downgrade
+    owner: root
+    group: root
+    mode: '0644'
+  register: resolved_dns_config
+
+# Task 35.3: Create direct resolv.conf configuration
+- name: Create resolv.conf with upstream DNS servers
+  copy:
+    dest: /etc/resolv.conf
+    content: |
+      # DNS configuration for Mythic server
+      # Using upstream DNS directly (systemd-resolved stub disabled for DNS C2)
+      nameserver 8.8.8.8
+      nameserver 1.1.1.1
+      nameserver 8.8.4.4
+      options edns0 trust-ad
+    owner: root
+    group: root
+    mode: '0644'
+  register: resolv_conf_update
+
+# Task 35.4: Restart systemd-resolved if configuration changed
+- name: Restart systemd-resolved
+  systemd:
+    name: systemd-resolved
+    state: restarted
+  when: resolved_dns_config.changed
+
+# Task 35.5: Wait for systemd-resolved to stabilize
+- name: Wait for systemd-resolved to stabilize
+  pause:
+    seconds: 5
+
+# Task 35.6: Verify port 53 is completely free for DNS C2
+- name: Verify port 53 is available for DNS C2 profile
+  shell: |
+    if ss -tulnp | grep ':53' | grep -q -E '(systemd-resolve|resolved)'; then
+      echo "ERROR: systemd-resolved still binding to port 53"
+      ss -tulnp | grep ':53'
+      exit 1
+    fi
+    echo "SUCCESS: Port 53 is free for DNS C2 profile"
+  register: port_53_verify
+  changed_when: false
+  failed_when: port_53_verify.rc != 0
+
+# Task 35.7: Verify DNS resolution still works
+- name: Test DNS resolution after disabling stub listener
+  command: nslookup google.com
+  register: dns_test
+  changed_when: false
+  failed_when: dns_test.rc != 0
+  retries: 3
+  delay: 2
+
+# Task 36: Check if DNS C2 profile is installed
+- name: Check if DNS C2 profile is installed
+  stat:
+    path: "{{ mythic_install_dir }}/InstalledServices/dns"
+  register: dns_profile_installed
+
+# Task 37: Install DNS C2 profile
+- name: Install DNS C2 profile
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli install github https://github.com/MythicC2Profiles/dns.git"
+  when: not dns_profile_installed.stat.exists
+  register: dns_install
+
+# Task 38: Check if Poseidon agent is installed
+- name: Check if Poseidon agent is installed
+  stat:
+    path: "{{ mythic_install_dir }}/InstalledServices/poseidon"
+  register: poseidon_agent_installed
+
+# Task 39: Install Poseidon agent
+- name: Install Poseidon agent
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli install github https://github.com/MythicAgents/poseidon.git"
+  when: not poseidon_agent_installed.stat.exists
+  register: poseidon_install
+
+# Task 40: Check if Apollo agent is installed
+- name: Check if Apollo agent is installed
+  stat:
+    path: "{{ mythic_install_dir }}/InstalledServices/apollo"
+  register: apollo_agent_installed
+
+# Task 41: Install Apollo agent
+- name: Install Apollo agent
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli install github https://github.com/MythicAgents/Apollo.git"
+  when: not apollo_agent_installed.stat.exists
+  register: apollo_install
+
+# Task 42: Copy SSL certificate to HTTP profile directory
+- name: Copy SSL certificate to HTTP profile directory
+  copy:
+    src: "{{ mythic_ssl_dir }}/mythic.crt"
+    dest: "{{ mythic_install_dir }}/InstalledServices/http/http/c2_code/fullchain.pem"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0644'
+    remote_src: yes
+  when: http_profile_installed.stat.exists or http_install.changed
+
+# Task 43: Copy SSL key to HTTP profile directory
+- name: Copy SSL key to HTTP profile directory
+  copy:
+    src: "{{ mythic_ssl_dir }}/mythic.key"
+    dest: "{{ mythic_install_dir }}/InstalledServices/http/http/c2_code/privkey.pem"
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0600'
+    remote_src: yes
+  when: http_profile_installed.stat.exists or http_install.changed
+
+# Task 44: Configure HTTP profile for SSL
+- name: Configure HTTP profile for SSL
+  copy:
+    dest: "{{ mythic_install_dir }}/InstalledServices/http/http/c2_code/config.json"
+    content: |
+      {
+          "instances": [
+              {
+                  "port": 80,
+                  "key_path": "privkey.pem",
+                  "cert_path": "fullchain.pem",
+                  "debug": false,
+                  "use_ssl": true,
+                  "ServerHeaders": {
+                      "Cache-Control": "max-age=0, no-cache",
+                      "Connection": "keep-alive",
+                      "Content-Type": "application/javascript; charset=utf-8",
+                      "Pragma": "no-cache",
+                      "Server": "NetDNA-cache/2.2"
+                  },
+                  "error_file_path": "",
+                  "error_status_code": 404,
+                  "payloads": {}
+              }
+          ]
+      }
+    owner: "{{ mythic_user }}"
+    group: "{{ mythic_user }}"
+    mode: '0644'
+  when: http_profile_installed.stat.exists or http_install.changed
+
+# Task 45: Restart Mythic to load installed profiles and agents
+- name: Restart Mythic to load installed profiles and agents
+  shell: "cd {{ mythic_install_dir }} && sudo -u {{ mythic_user }} ./mythic-cli restart"
+  when: http_install.changed or smb_install.changed or tcp_install.changed or dns_install.changed or poseidon_install.changed or apollo_install.changed
+  register: mythic_restart
+  changed_when: "'Restarting' in mythic_restart.stdout or 'Starting' in mythic_restart.stdout"
+
+# Task 46: Wait for Mythic web interface after restart
+- name: Wait for Mythic web interface after restart
+  uri:
+    url: "https://{{ ansible_host }}:{{ mythic_nginx_port }}"
+    validate_certs: no
+    status_code: 200
+  register: result
+  until: result.status == 200
+  retries: 30
+  delay: 10
+  ignore_errors: yes
+  when: mythic_restart.changed
+
+# Task 47: Get Mythic admin password
+- name: Get Mythic admin password
+  shell: "cat {{ mythic_install_dir }}/.env | grep MYTHIC_ADMIN_PASSWORD | cut -d '=' -f2"
+  register: mythic_admin_password
+  changed_when: false
+
+# Task 48: Display access information
+- name: Display Mythic access information
+  debug:
+    msg:
+      - "================================"
+      - "Mythic C2 Installation Complete!"
+      - "================================"
+      - "Web Interface: https://{{ mythic_server_cn }}:{{ mythic_nginx_port }}"
+      - "               https://{{ ansible_host }}:{{ mythic_nginx_port }}"
+      - "               https://localhost:{{ mythic_nginx_port }}"
+      - ""
+      - "Mythic Admin Credentials:"
+      - "  Username: mythic_admin"
+      - "  Password: {{ mythic_admin_password.stdout }}"
+      - ""
+      - "SSH Access:"
+      - "  ssh {{ mythic_user }}@{{ mythic_server_cn }}"
+      - "  ssh {{ mythic_user }}@{{ ansible_host }}"
+      - "  Password: {{ mythic_user_password }}"
+      - ""
+      - "Installed C2 Profiles:"
+      - "  - HTTP (SSL-enabled on port 80)"
+      - "  - SMB"
+      - "  - TCP"
+      - "  - DNS"
+      - ""
+      - "Installed Agents:"
+      - "  - Poseidon (cross-platform)"
+      - "  - Apollo (Windows)"
+      - ""
+      - "CA Certificate: {{ mythic_ssl_dir }}/ca.crt"
+      - "================================"

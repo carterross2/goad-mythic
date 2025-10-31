@@ -1,0 +1,8 @@
+  - vm_name: "{{ range_id }}-mythic"
+    hostname: "{{ range_id }}-mythic"
+    template: ubuntu-22.04-x64-server-template
+    vlan: 10
+    ip_last_octet: 200
+    ram_gb: 8
+    cpus: 4
+    linux: true
